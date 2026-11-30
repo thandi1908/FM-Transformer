@@ -16,15 +16,20 @@
 export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK}
 
 CONFIG="${1:-fm_default}"
+CFG_PATH="$CONFIG"
+[[ "$CFG_PATH" == *.yaml ]] || CFG_PATH="$CFG_PATH.yaml"
+[[ -f "$CFG_PATH" ]] || CFG_PATH="configs/$CFG_PATH"
 
 # Outside a job: read run.nodes from the config and submit ourselves with it
 # (a #SBATCH directive cannot be computed at runtime; the CLI flag overrides it).
 if [[ -z "${SLURM_JOB_ID:-}" ]]; then
-    CFG_PATH="$CONFIG"
-    [[ "$CFG_PATH" == *.yaml ]] || CFG_PATH="$CFG_PATH.yaml"
-    [[ -f "$CFG_PATH" ]] || CFG_PATH="configs/$CFG_PATH"
     NODES=$(awk '/^run:/{f=1; next} f && /^[^ ]/{exit} f && $1=="nodes:"{print $2; exit}' "$CFG_PATH")
     exec sbatch --nodes="${NODES:-1}" "$0" "$CONFIG"
 fi
 
-srun pixi run --frozen -e train-comet python scripts/train.py "$CONFIG"
+# The pixi environment follows the config's logger: logging.wandb: true -> train-wandb, else train-comet
+# (which also serves comet: false). PIXI_ENV overrides it.
+WANDB=$(awk '/^logging:/{f=1; next} f && /^[^ ]/{exit} f && $1=="wandb:"{print $2; exit}' "$CFG_PATH")
+if [[ "$WANDB" == "true" ]]; then DEFAULT_ENV=train-wandb; else DEFAULT_ENV=train-comet; fi
+
+srun pixi run --frozen -e "${PIXI_ENV:-$DEFAULT_ENV}" python scripts/train.py "$CONFIG"

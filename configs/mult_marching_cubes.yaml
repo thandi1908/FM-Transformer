@@ -22,9 +22,12 @@ run:
   ckpt_dir: null             # used as is; null -> $LEGO_CKPT_DIR (else ./checkpoints/) + flow/ or mult/
 
 logging:
-  comet: true
-  csv_dir: null              # when comet is false: directory for a lightning CSVLogger (metrics.csv); null = no logging
-  project: lego_pdgid        # api key / workspace come from .env
+  comet: false
+  wandb: true                # at most one of comet / wandb; WANDB_API_KEY (or `wandb login`) and WANDB_ENTITY from .env
+  entity: null               # wandb team or user; null -> $WANDB_ENTITY, else your default entity
+  wandb_dir: null            # where wandb writes its local run files; null -> the working directory
+  csv_dir: null              # when comet and wandb are false: directory for a lightning CSVLogger (metrics.csv); null = no logging
+  project: lego_pdgid        # comet / wandb project
 
 config:
   dl_conf:

@@ -18,13 +18,17 @@ if not cfg_path.is_file():
 cfg = yaml.safe_load(cfg_path.read_text())
 run, log_conf, config = cfg["run"], cfg["logging"], cfg["config"]
 
-if (ROOT / ".env").is_file():  # optional: LEGO_DATA_DIR / LEGO_CKPT_DIR / the comet key
+if (ROOT / ".env").is_file():  # optional: LEGO_DATA_DIR / LEGO_CKPT_DIR / the comet or wandb key
     for _l in (ROOT / ".env").read_text().splitlines():
         if "=" in _l and not _l.lstrip().startswith("#"):
             _k, _v = _l.split("=", 1)
             os.environ.setdefault(_k.strip(), _v.strip().strip('"\''))
 
-if log_conf["comet"]:
+# logging.comet / logging.wandb: at most one; neither -> logging.csv_dir's CSV logger, or no logging
+use_comet, use_wandb = bool(log_conf.get("comet")), bool(log_conf.get("wandb"))
+if use_comet and use_wandb:
+    raise SystemExit("logging: set at most one of comet and wandb to true")
+if use_comet:
     import comet_ml  # noqa: F401  must precede torch/lightning for auto-logging
 
 import lightning as ltng
@@ -71,7 +75,7 @@ if scheduler is not None and "total_steps" not in scheduler:
         run["dataset_size"] / (bs * len(devices) * nodes * run.get("accumulate_grad_batches", 1))
     )
 
-if log_conf["comet"]:
+if use_comet:
     from lightning.pytorch.loggers import CometLogger
 
     logger = CometLogger(
@@ -80,6 +84,17 @@ if log_conf["comet"]:
         workspace=os.environ.get("COMET_WORKSPACE"),
         mode="get_or_create",
         name=name,
+    )
+elif use_wandb:
+    from lightning.pytorch.loggers import WandbLogger
+
+    # the API key comes from WANDB_API_KEY (.env) or `wandb login`; WANDB_MODE=offline logs locally
+    logger = WandbLogger(
+        project=log_conf["project"],
+        entity=log_conf.get("entity") or os.environ.get("WANDB_ENTITY"),
+        name=name,
+        save_dir=log_conf.get("wandb_dir") or ".",
+        log_model=False,   # checkpoints are written to ckpt_dir below, not uploaded
     )
 elif log_conf.get("csv_dir"):
     from lightning.pytorch.loggers import CSVLogger
@@ -99,8 +114,10 @@ config["additional"]["git_rev"] = git_rev
 
 if logger:
     logger.log_hyperparams(config)
-if log_conf["comet"]:
+if use_comet:
     logger.experiment.log_asset(str(cfg_path), file_name=cfg_path.name)
+elif use_wandb:   # a no-op on ranks > 0
+    logger.experiment.save(str(cfg_path.resolve()), base_path=str(cfg_path.resolve().parent), policy="now")
 
 trainer = ltng.Trainer(
     max_epochs=epochs,

@@ -63,6 +63,9 @@ x-transformers = "==2.14.2"
 [feature.comet.dependencies]
 comet-ml = "*"
 
+[feature.wandb.dependencies]
+wandb = "*"
+
 [feature.ci.dependencies]
 pip = ">=25.3,<26"
 pytest = "*"
@@ -79,4 +82,6 @@ train = { features = ["base", "cuda", "modern"], no-default-feature = true }
 train-comet = { features = ["base", "cuda", "modern", "comet"], no-default-feature = true }
 train-legacy = { features = ["base", "cuda", "legacy"], no-default-feature = true }
 train-legacy-comet = { features = ["base", "cuda", "legacy", "comet"], no-default-feature = true }
+train-wandb = { features = ["base", "cuda", "modern", "wandb"], no-default-feature = true }
+train-legacy-wandb = { features = ["base", "cuda", "legacy", "wandb"], no-default-feature = true }
 ci = { features = ["base", "cpu", "ci"], no-default-feature = true }

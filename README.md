@@ -78,7 +78,8 @@ when a `prep` is given); a raw dict needs `prep=DataPrep(config)` and runs `GetL
 ### Training
 
 `python scripts/train.py <config>` (`configs/fm_default.yaml`, `configs/mult_default.yaml`) is the entry point.
-Devices, precision, compile, seeds (`init_seed`, `data_seed`), logging (Comet, or a CSV logger via
+Devices, precision, compile, seeds (`init_seed`, `data_seed`), logging (Comet with `logging.comet: true`,
+Weights & Biases with `logging.wandb: true` -- `logging.entity`, `WANDB_API_KEY` / `WANDB_ENTITY` from `.env`, pixi environment `train-wandb` --, or a CSV logger via
 `logging.csv_dir`), `ckpt_dir` and resuming (`resume_from`: weights; `resume_ckpt`: a Lightning checkpoint with
 optimizer state) come from the YAML's `run` / `logging` sections. `warmup_cosine`'s `total_steps` is the trainer's
 exact step count (`run.dataset_size` only sizes a construction placeholder); an optional `run.max_steps` ends

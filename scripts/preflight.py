@@ -144,12 +144,25 @@ if train_model == "fm" and mc.get("ot_coupling"):
     except ImportError:
         bad("ot_coupling=True but torch_linear_assignment missing -> on_fit_start raises. "
             "It is a pixi dependency: run `pixi install -e <env>`")
-if cfg.get("logging", {}).get("comet"):
+log_conf = cfg.get("logging", {})
+if log_conf.get("comet") and log_conf.get("wandb"):
+    bad("logging: comet and wandb are both true -- set at most one")
+elif log_conf.get("comet"):
     try:
         import comet_ml  # noqa: F401
         ok("comet: true and comet_ml importable")
     except ImportError:
         bad("comet: true but comet_ml missing -- use a *-comet environment")
+elif log_conf.get("wandb"):
+    try:
+        import wandb  # noqa: F401
+        ok("wandb: true and wandb importable")
+    except ImportError:
+        bad("wandb: true but wandb missing -- use a *-wandb environment")
+    if not (os.environ.get("WANDB_API_KEY") or os.environ.get("WANDB_MODE") in ("offline", "disabled")
+            or (Path.home() / ".netrc").is_file()):
+        warn("wandb: no WANDB_API_KEY (.env), WANDB_MODE=offline or ~/.netrc from `wandb login` -- "
+             "the run would stop at login")
 if train_model == "mult" and "max_count" not in config.get("mm_conf", {}):
     warn("mm_conf.max_count unset: config resolution builds a MultLoader, i.e. an "
          "extra full load of data_prepped.pt before training starts")
