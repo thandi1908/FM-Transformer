@@ -207,13 +207,17 @@ class GenerateOut(torch.nn.Module):
         return self.gen_mult.passthrough_prob(*self._mult_in(self._model_cond(cond, prepped)))
 
     def gen_model_w_g4_args(self, n, pos, mom, energy, density, size, pdgids, Z=None, A=None, passthrough=True,
-                            rng=None, gt_mult=None):
+                            rng=None, gt_mult=None, Config=None):
         """Geant4-shaped entry point: broadcast the per-gun arguments to ``B * n`` events
         and return ``{per_event, per_particle, per_voxel}`` in *model* normalisation
         (``per_event["E_dep"]`` is the normalised scalar, not MeV, always on the log/linear ``norm_edep`` scale that
         callers decode with ``edep_log_min``: a ``model_conf.edep_wall`` row is re-encoded on it here).
-        ``rng`` as in ``__call__``, with ``B * n`` keys (gun-major, as ``repeat_interleave`` orders the events)."""
-        sols, _, _ = self(self._g4_cond(n, pos, mom, energy, density, size, pdgids, Z, A), passthrough=passthrough,
+        ``rng`` as in ``__call__``, with ``B * n`` keys (gun-major, as ``repeat_interleave`` orders the events).
+        ``Config`` is the geometry id of a ``cat_cond`` checkpoint (e.g. the marching-cube configuration, 0-255);
+        arguments that are not conditioning scalars of the checkpoint (``density``, ``size``, ``Z``, ``A``) may be
+        ``None``."""
+        sols, _, _ = self(self._g4_cond(n, pos, mom, energy, density, size, pdgids, Z, A, Config),
+                          passthrough=passthrough,
                           gt_mult=gt_mult, **_rng_kw(rng))
         s = _F(sols)
         edep = s.edep
@@ -232,20 +236,22 @@ class GenerateOut(torch.nn.Module):
             out["per_slab"] = {"E_dep": self.dp.norm_edep(self.edep_layers)}
         return out
 
-    def passthrough_prob_w_g4_args(self, n, pos, mom, energy, density, size, pdgids, Z=None, A=None):
+    def passthrough_prob_w_g4_args(self, n, pos, mom, energy, density, size, pdgids, Z=None, A=None, Config=None):
         """``passthrough_prob`` with the arguments of ``gen_model_w_g4_args``."""
-        return self.passthrough_prob(self._g4_cond(n, pos, mom, energy, density, size, pdgids, Z, A))
+        return self.passthrough_prob(self._g4_cond(n, pos, mom, energy, density, size, pdgids, Z, A, Config))
 
-    def _g4_cond(self, n, pos, mom, energy, density, size, pdgids, Z, A):
+    def _g4_cond(self, n, pos, mom, energy, density, size, pdgids, Z, A, Config=None):
         device = next(self.model.parameters()).device
-        pos, mom, energy, density, size, pdgids, Z, A = (
-            None if t is None else t.to(device) for t in (pos, mom, energy, density, size, pdgids, Z, A))
+        pos, mom, energy, density, size, pdgids, Z, A, Config = (
+            None if t is None else torch.as_tensor(t).to(device)
+            for t in (pos, mom, energy, density, size, pdgids, Z, A, Config))
 
-        scalar_src = {"Density": density, "Z": Z, "A": A, "Size": size}
+        scalar_src = {"Density": density, "Z": Z, "A": A, "Size": size,
+                      "Config": None if Config is None else Config.to(pos.dtype)}
         missing = [k for k in self.cond_names if scalar_src.get(k) is None]
         if missing:
             raise ValueError(f"gen_model_w_g4_args missing conditioning arrays for {missing}")
-        if "Size" not in self.cond_names and size.shape[0] != 1:
+        if "Size" not in self.cond_names and size is not None and size.reshape(-1).shape[0] != 1:
             raise ValueError("Multiple sizes not yet supported (size is not a conditioning variable).")
 
         shapes = {

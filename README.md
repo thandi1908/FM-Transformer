@@ -53,7 +53,8 @@ Each input has batch size `1` or `B`; `n` samples are drawn per event, so the ou
 **direction**: it is normalised and scaled by `energy` internally, and `pos` is ray-traced onto the conditioning
 cube (the raw `gen(cond)` path below needs energy-scaled momentum). Every name in the flow's `cond_scalars` must be
 supplied -- `Density`, `Z`, `A`, `Size` for current checkpoints; a legacy `("Density",)` checkpoint ignores `Z` and
-`A`, and one without `Size` takes a single `size`. `passthrough=False` skips the pass-through token;
+`A`, and one without `Size` takes a single `size`. A marching-cube checkpoint (`cond_scalars: [Config]`) takes the
+configuration id as `Config=torch.tensor([37])` and `None` for `density` and `size`. `passthrough=False` skips the pass-through token;
 `passthrough_prob_w_g4_args(...)` returns its probability.
 
 ---
@@ -250,6 +251,7 @@ Top-level FM options:
 | `manifold` | — | Required. List of factor dicts whose dims sum to 7, e.g. `[{name: euclidean, dim: 1}, {name: sphere, dim: 3}, {name: sphere, dim: 3}]`. The old eval'd string form (`"ProductManifold([...], (3, 3))"`) still loads with a `DeprecationWarning`. |
 | `max_energy` | — | Required (here or in `meta.json`). Upper energy bound (MeV) for the `EnergyProjections` normalisation; with `dl_conf.lds_args.cutoff_mev` (lower bound) it maps physical energy to/from the bounded `[0, 1]` energy scalar. A pure normalisation ceiling: it may exceed the gun energy (E_dep can exceed T_kin). |
 | `cond_scalars` | from `meta.json`, else `("Density",)` | Per-event conditioning scalars; sets the row layout (see Data structure). |
+| `cat_cond` | from `meta.json`, else `None` | `{name: n}`: the conditioning scalar `name` holds a categorical id in `[0, n)` (e.g. the marching-cube configuration, `{Config: 256}`). Its row's token is an `nn.Embedding(n, h_dim)` of the id instead of a linear map of the value (`model_args.cat_cond = {slot, n}`, set at resolve). One such scalar. Not with `canon_sym` / `sym_aug`: a cube rotation changes which id an event belongs to. |
 | `energy_kin` | from `meta.json`, else `True` | Use Geant4's recorded kinetic energy as the energy scalar instead of `|p|` (which saturates for hadrons). |
 | `edep_log_min` | `None` | Log-scale the E_dep row: `log(E_dep/edep_log_min)/log(max_energy/edep_log_min)`, clamped to `[0, 1]`; `None` keeps `E_dep/max_energy`. |
 | `overflow_delta` | `0.0` | Sentinel offset: zero-valued outgoing-energy cells (the full-energy atom, `E_out >= E_in`) and zero-deposit E_dep targets are written to `-overflow_delta`, so the flow can separate the atom from the continuum. |
@@ -311,6 +313,7 @@ reproduces exactly, while fresh configs use the library default of 10.
 | Key | Default | Effect |
 |---|---|---|
 | `cond_scalars` | from `meta.json`, else `("Density",)` | Per-event conditioning scalars prepended to the incoming token; the input width is derived as `len(cond_scalars) + 7`. |
+| `cat_cond` | from `meta.json`, else `None` | As `model_conf.cat_cond`: the id's column of the incoming token is zeroed and an `nn.Embedding(n, h_dim)` of it is added to the input projection. Not with `canon_sym`, `sym_aug` or `train_inverse`. |
 | `max_energy`, `edep_log_min` | from `meta.json`, `None` | Normalisation of the incoming energy scalar (`GenerateOut` rebases the input when the flow's ceiling differs) and of E_dep, as for the flow. |
 | `canon_sym` | `False` | Canonicalise the incoming direction onto a reference cube face (`proj_in`). |
 | `train_inverse` | `False` | Also train `InvModel` (incoming PID from the outgoing set), needed by `GenerateIn`; `inv_h_dim`, `inv_n_layers`, `inv_n_heads`, `inv_model_args` default to the count model's. |
@@ -406,6 +409,7 @@ default `odeint_conf.amp`) and `x_transformers_version` (the qk-norm scale above
 | `legofmt/distill/distill.py`, `legofmt/distill/reflow.py` | Flow-map self-distillation loss; reflow teacher and the one-step `LEGOLtngDirect` / `GenerateOutDirect` variants. |
 | `legofmt/mod_comps/config.py`, `legofmt/mod_comps/optimizers.py` | Config resolution (`Resolved*Config`, manifold building, version stamps) and the optimizer registry (`BatchedMuon`, `"schedulefree"`, `"warmup_cosine"`). |
 | `legofmt/multiplicity/model.py` | `MultModel`: autoregressive Decoder over PDG-id slots producing per-type particle counts, with the pass-through head; optional `InvModel`. |
+| `legofmt/data/merge.py` | `merge_chunks`: raw `GetLEGOData` chunks -> `data_packed.pt` / `data_prepped.pt` + `meta.json`, one chunk in memory at a time (`gen_data.py`, `prep_marching_cubes.py`). |
 | `legofmt/data/dataloaders.py` | `LEGODataset` (energy cutoff, sorting, NaN handling via `GetLEGOData`; collates to `DataStruct`), the length-bucket batch sampler and `make_loader`. |
 | `legofmt/data/prep.py` | `DataPrep`: energy normalisation, `CubeTrace` ray projection, `manifold.projx`, the per-event scalar rows, `norm_e`/`norm_edep`. |
 | `legofmt/data/struct.py` | `DataStruct(f, m, am)`, the `_F` views, and the process-global `set_layout`. |
@@ -413,4 +417,4 @@ default `odeint_conf.amp`) and `x_transformers_version` (the qk-norm scale above
 | `legofmt/log_metrics/val_metrics.py` | `ShowerValMetrics`: MMD and per-feature W1 on particle kinematics and event summaries (vendored from `lego-eval`). |
 | `legofmt/compat.py` | Loading older checkpoints: parameter renames, qk-norm scale, fp32 attention, legacy manifold strings; the dynamic-shape attention patch. |
 | `legofmt/viz/*` | Corner plots and cube plots (not used at train time). |
-| `scripts/` | `train.py`, `preflight.py`, `submit_slrm.sh`, `gen_data.py` (Geant4 via `pyg4lego`), `train_edep_ae.py`. |
+| `scripts/` | `train.py`, `preflight.py`, `submit_slrm.sh`, `gen_data.py` (Geant4 via `pyg4lego`), `prep_marching_cubes.py` (pyg4lego's marching-cube `.npz` events -> one folder conditioned on the configuration id, `cat_cond`), `train_edep_ae.py`. |

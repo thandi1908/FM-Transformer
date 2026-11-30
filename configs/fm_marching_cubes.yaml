@@ -1,0 +1,106 @@
+# Flow-matching model training config.
+# Marching-cube geometries: one dataset over the 256 configurations, conditioned on the configuration id
+# (cond_scalars ["Config"], embedded with an nn.Embedding via meta.json's cat_cond).
+# Data: python scripts/prep_marching_cubes.py <events_0.1 dir> $LEGO_DATA_DIR/marching_cubes_0.1
+# Usage: python scripts/train.py configs/fm_marching_cubes.yaml
+
+run:
+  train_model: fm            # fm | mult
+  name: mc_fm_v1
+  devices: [0, 1, 2, 3]
+  nodes: 1                   # number of nodes (SLURM --nodes / Trainer num_nodes); devices are per node
+  precision: bf16-mixed      # ~20% faster than 32 at equal metrics; pre-2.25.5 (qk scale 1000) checkpoints get
+                             # fp32 attention automatically
+  matmul_precision: medium
+  dtype: float32
+  epochs: 10
+  dataset_size: 20_000_000     # placeholder for the scheduler at construction; fit uses the exact step count
+  compile: model             # false | model
+  gradient_clip_val: 1.0
+  val_check_interval: 0.2
+  limit_val_batches: 4
+  strategy: ddp
+  ckpt_dir: null             # used as is; null -> $LEGO_CKPT_DIR (else ./checkpoints/) + flow/ or mult/
+
+logging:
+  comet: true
+  csv_dir: null              # when comet is false: directory for a lightning CSVLogger (metrics.csv); null = no logging
+  project: lego_pdgid        # api key / workspace come from .env
+
+config:
+  dl_conf:
+    lds_args:
+      data: marching_cubes_0.1   # prefixed with $LEGO_DATA_DIR at runtime
+      frac: 1.0
+      cutoff_mev: 10
+      min_particles: 0
+    bs: 4096
+    num_workers: 16
+
+  val_conf:
+    val_frac: 0.01
+    seed: 0
+
+  base_conf:
+    kappa: 8.0
+    bs_frac: 0.0
+    base_dist: poles
+    scale_dist: sm_norm
+    sm_scale: 0.5            # sm_norm tanh temperature (0.5 = old /2); raise to flatten the energy base
+    tanh_theta: true
+
+  model_conf:
+    manifold:
+      - { name: euclidean, dim: 1 }
+      - { name: sphere, dim: 3 }
+      - { name: sphere, dim: 3 }
+    ot_coupling: true
+    # max_energy (1000 MeV), cond_scalars ([Config]) and cat_cond ({Config: 256}) come from meta.json
+    t_dist: sd3
+    t_dist_scale: 0.0
+    t_dist_shift: 1.3       # density ~ k*t^(k-1): slight right shift toward t=1 (1.0 = off)
+    one_step_euler_fac: 0.
+    reflow_kwargs: {method: midpoint, step_size: 0.5}
+    reflow_start_epoch: 0    # >0 is the only on-switch for self-reflow (a reflow_path teacher runs from step 0)
+    reflow_every: 4
+    base_pretrain_batches: 1000
+    base_pretrain_bs: 16384
+    mask_conf: { p_forward: 1. }
+    canon_sym: false         # must stay off: a cube rotation turns one configuration into another
+    model_args:
+      h_dim: 256
+      in_dim: 7
+      nlayers: 6
+      nhead: 8
+      dropout: 0.
+      ff_mult: 4
+      nvtypes: 2
+      use_adaptive_rmsnorm: true
+      use_adaptive_layerscale: true
+      ff_swish: true
+      ff_glu: true
+      ff_no_bias: false
+      attn_flash: true
+      attn_qk_norm: true
+      attn_value_rmsnorm: true
+
+  opt_conf:
+    opt: muon
+    lr: 1.0e-3
+    momentum: 0.95
+    nesterov: true
+    ns_steps: 5
+    weight_decay: 7.0e-3
+    weight_decouple: true
+    adamw_lr: 3.0e-3
+    adamw_betas: [0.9, 0.999]
+    adamw_wd: 1.0e-2
+    adamw_eps: 1.0e-8
+    scheduler:                # total_steps = the trainer's exact step count
+      cls: warmup_cosine
+      warmup_frac: 0.1
+      eta_min: 1.0e-6
+      interval: step
+
+  additional:
+    notes: ""

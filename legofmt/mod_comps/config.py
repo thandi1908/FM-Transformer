@@ -22,7 +22,7 @@ from legofmt.compat import (
     build_manifold_from_string, migrate_legacy_mult_heads,
     qk_norm_scale_compat, rename_ntokens,
 )
-from legofmt.data.struct import set_layout
+from legofmt.data.struct import cond_slot, set_layout
 from legofmt.geometry.product_manifold import ProductManifold
 
 _MANIFOLDS: dict[str, type] = {
@@ -104,6 +104,27 @@ class ResolvedLEGOConfig:
     n_lat: int             # its latent width K, flown as one extra token of the field (0 = off)
 
 
+def _cat_cond_spec(spec: dict | None, cond_scalars: tuple[str, ...], canon_sym: bool, sym_aug: bool,
+                   where: str) -> tuple[str, int] | None:
+    """``{name: n}`` (``model_conf.cat_cond`` / ``mm_conf.cat_cond``, defaulting to meta.json's ``cat_cond``) ->
+    ``(name, n)``: the conditioning scalar ``name`` holds an id in ``[0, n)`` that the model embeds with an
+    ``nn.Embedding`` instead of reading it as a number. One categorical scalar for now."""
+    if not spec:
+        return None
+    if len(spec) != 1:
+        raise ValueError(f"{where}.cat_cond takes one categorical conditioning scalar, got {dict(spec)}.")
+    (name, n), = spec.items()
+    if name not in cond_scalars:
+        raise ValueError(f"{where}.cat_cond names {name!r}, which is not in cond_scalars {cond_scalars}.")
+    if int(n) != n or n < 1:
+        raise ValueError(f"{where}.cat_cond[{name!r}] must be a positive number of categories, got {n}.")
+    if canon_sym or sym_aug:
+        raise ValueError(f"{where}.cat_cond with canon_sym / sym_aug: a cube rotation of an event changes which "
+                         f"{name!r} it belongs to (e.g. which geometry), so the canonicalised event would keep the "
+                         "wrong id. Turn canon_sym and sym_aug off.")
+    return name, int(n)
+
+
 def _edep_ae_spec(model_conf: dict) -> dict | None:
     """``model_conf.edep_ae``: ``{path: <scripts/train_edep_ae.py output>}`` is loaded once and replaced by its
     ``{"config", "state_dict"}`` (the path kept), so the saved flow config carries the autoencoder."""
@@ -163,6 +184,8 @@ def _resolve_fresh(config: dict) -> ResolvedLEGOConfig:
     model_args["npdgids"] = pdgids.shape[0] + 1
     model_args.setdefault("max_seq_l", meta["ntokens"])
     model_conf.setdefault("cond_scalars", tuple(meta.get("cond_scalars", ("Density",))))
+    if meta.get("cat_cond"):
+        model_conf.setdefault("cat_cond", dict(meta["cat_cond"]))
     if "energy_kin" in meta:
         model_conf.setdefault("energy_kin", bool(meta["energy_kin"]))
     if "cuboid_dim" in meta:
@@ -246,6 +269,11 @@ def _build_resolved(config: dict, max_seq_l: int, pdgids: torch.Tensor, state_di
     cond_scalars = tuple(model_conf.get("cond_scalars", ("Density",)))
     n_prefix = len(cond_scalars) + 1  # + edep slot (generated)
     set_layout(cond_scalars)
+    cat = _cat_cond_spec(model_conf.get("cat_cond"), cond_scalars, c["canon_sym"], c["sym_aug"], "model_conf")
+    if cat is not None:   # CFMTrafo_x embeds the id on its row
+        model_args["cat_cond"] = {"slot": cond_slot(cat[0]), "n": cat[1]}
+    else:
+        model_args.pop("cat_cond", None)
     geom = model_args.get("geom_encoder")
     if geom is not None:
         layers = [[float(v) for v in row] for row in geom.get("layers") or []] * int(geom.pop("repeat", 1))
@@ -359,6 +387,7 @@ class ResolvedMultConfig:
     inv_h_dim: int
     inv_n_layers: int
     inv_n_heads: int
+    cat_cond: dict | None = None   # {"col", "n"}: the in_tok column holding a categorical id, and its vocab size
 
 
 def resolve_mult_config(full_config: dict) -> ResolvedMultConfig:
@@ -386,6 +415,8 @@ def _resolve_fresh_mult(config: dict) -> ResolvedMultConfig:
     if "bs" in mm_conf and dl_conf.get("bs", mm_conf["bs"]) != mm_conf["bs"]:
         raise ValueError(f"mm_conf.bs={mm_conf['bs']} (the loader's) != dl_conf.bs={dl_conf['bs']}: set one")
     mm_conf.setdefault("cond_scalars", tuple(meta.get("cond_scalars", ("Density",))))
+    if meta.get("cat_cond"):
+        mm_conf.setdefault("cat_cond", dict(meta["cat_cond"]))
     set_layout(tuple(mm_conf["cond_scalars"]))  # before MultLoader, which reads layout-dependent accessors
     n_prefix = len(mm_conf["cond_scalars"]) + 1
     mm_conf.setdefault("max_out_particles", meta["ntokens"] - (n_prefix + 1))
@@ -429,6 +460,10 @@ def _build_resolved_mult(config: dict, state_dict: dict | None) -> ResolvedMultC
     ptypes, ptypes_in = torch.as_tensor(mm_conf["ptypes"]), torch.as_tensor(mm_conf["ptypes_in"])
     cond_scalars = tuple(mm_conf.get("cond_scalars", ("Density",)))
     set_layout(cond_scalars)
+    cat = _cat_cond_spec(mm_conf.get("cat_cond"), cond_scalars, c["canon_sym"], c["sym_aug"], "mm_conf")
+    if cat is not None and c["train_inverse"]:
+        raise NotImplementedError("mm_conf.cat_cond with train_inverse: the inverse model reads the conditioning "
+                                  "scalars as numbers.")
 
     return ResolvedMultConfig(
         **c,
@@ -449,4 +484,5 @@ def _build_resolved_mult(config: dict, state_dict: dict | None) -> ResolvedMultC
         inv_h_dim=mm_conf.get("inv_h_dim", c["h_dim"]),
         inv_n_layers=mm_conf.get("inv_n_layers", c["n_layers"]),
         inv_n_heads=mm_conf.get("inv_n_heads", c["n_heads"]),
+        cat_cond=None if cat is None else {"col": cond_scalars.index(cat[0]), "n": cat[1]},
     )

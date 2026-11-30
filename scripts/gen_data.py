@@ -13,19 +13,16 @@ is given:
     python gen_data.py OUT merge MAX_OUT [--padded]   # drop events with > MAX_OUT outgoing (none: keep all), prep, write
 """
 
-import json
 import os
 import subprocess
 import sys
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 import pyg4lego
 
 from legofmt.data.dataloaders import GetLEGOData
-from legofmt.data.packed import PackedData
-from legofmt.data.prep import DataPrep
+from legofmt.data.merge import chunk_n_out, merge_chunks, print_stats
 
 n_items = 500        # density points swept per material
 n_events_per_item = 4000
@@ -106,73 +103,9 @@ config = {
     "cond_scalars": cond_scalars,
     "cuboid_dim": cuboid_dim,
 }
-prep = DataPrep(config)
-
-# One chunk in memory at a time (a 20M-event set went past 400 GB at once). DataPrep is per event, so prepping
-# chunk by chunk (packed, or into preallocated padded outputs) gives what one call over all events would.
-# mmap for the n_out pass only: it reads just the attention masks. The merge pass reads everything, and on
-# GPFS faulting a whole chunk in through mmap takes ~5x as long as a plain load.
 paths = [f"{out_dir}/chunks/chunk_{i}.pt" for i in range(n_chunks)]
-n_out = [torch.load(p, weights_only=False, mmap=True)[2].sum(1) - 1 for p in paths]   # outgoing per event; row 0 is the incoming
-sizes = [len(n) for n in n_out]
-n_out = torch.cat(n_out)
 if arg == "stats":
-    print(f"{len(n_out)} events, outgoing mean {n_out.float().mean():.2f}, max {int(n_out.max())}")
-    for cap in (32, 64, 96, 128, 160, 192, 256):
-        print(f"MAX_OUT {cap:4d} drops {int((n_out > cap).sum()):8d} events ({(n_out > cap).float().mean():.5f})")
+    print_stats(torch.cat(chunk_n_out(paths)))
     sys.exit()
-cap = int(n_out.max()) if arg == "none" else int(arg)
-keep = n_out <= cap
-L = 1 + int(n_out[keep].max())
-out, i, chunks, excess = None, 0, [], {}
-for path, kp in zip(paths, keep.split(sizes)):
-    pf, pm, pam, padd = torch.load(path, weights_only=False)
-    w = L - min(L, pf.shape[1])
-    parts = prep((F.pad(pf[kp, :L], (0, 0, 0, w), value=float("nan")),
-                  F.pad(pm[kp, :L], (0, w)),
-                  F.pad(pam[kp, :L], (0, w)),
-                  {k: v[kp] for k, v in padd.items()}))
-    del pf, pm, pam, padd
-    for p, e in DataPrep.edep_excess_max(parts[0]).items():   # per incoming pdgid: the E_dep cap's margin
-        excess[p] = max(excess.get(p, 0.0), e)
-    n_edep_layers = parts[3].shape[1] if len(parts) > 3 else None
-    if padded:   # (f, m, am[, E_dep_layers])
-        if out is None:
-            out = [t.new_empty((int(keep.sum()),) + t.shape[1:]) for t in parts]
-        for o, t in zip(out, parts):
-            o[i:i + len(t)] = t
-        i += len(parts[0])
-    else:
-        chunks.append(PackedData.from_padded(*parts[:3], n_prefix=len(cond_scalars) + 1,
-                                             edep_layers=parts[3] if len(parts) > 3 else None))
-    del parts
-
-if padded:
-    torch.save(tuple(out), f"{out_dir}/data_prepped.pt")
-    ntokens, pids = out[0].shape[1], out[0][..., -1]
-else:
-    packed = PackedData.concat(chunks)
-    del chunks
-    torch.save(packed.to_dict(), f"{out_dir}/data_packed.pt")
-    ntokens, pids = packed.L, packed.rows[:, -1]
-
-pdgids = pids.flatten().nan_to_num().unique()
-pdgids = pdgids[(0 < pdgids.abs()) & (pdgids.abs() < 100000000)].tolist() # filter pdgids
-
-meta_dict = {
-    "ntokens": ntokens,
-    "particles": pdgids,
-    "particles_in": pdgids_in.tolist(),
-    "max_energy": energy_max,
-    "cutoff_mev": energy_min,
-    "cond_scalars": cond_scalars,
-    "energy_kin": True,
-    "cuboid_dim": cuboid_dim,
-    "n_edep_layers": n_edep_layers,
-    "edep_excess_max_mev": dict(sorted(excess.items())),
-}
-if not padded:
-    meta_dict.update(format="packed", n_events=len(packed))
-
-with open(f"{out_dir}/meta.json", "w") as f:
-    json.dump(meta_dict, f, ensure_ascii=True, indent=4)
+merge_chunks(paths, out_dir, config, cap=None if arg == "none" else int(arg), padded=padded,
+             meta_extra={"particles_in": pdgids_in.tolist(), "max_energy": energy_max})

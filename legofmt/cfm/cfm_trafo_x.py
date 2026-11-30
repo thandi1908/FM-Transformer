@@ -75,6 +75,7 @@ class CFMTrafo_x(nn.Module):
         grad_ckpt: bool = False,
         geom_encoder: dict | None = None,
         lat_dim: int = 0,
+        cat_cond: dict | None = None,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -136,6 +137,13 @@ class CFMTrafo_x(nn.Module):
 
         self._register_load_state_dict_pre_hook(legacy_param_rename)
 
+        # model_conf.cat_cond: a categorical conditioning scalar (e.g. a geometry id). Its row's token is a learned
+        # embedding of the id; the raw value is zeroed before the linear embedding, so it never enters as a number.
+        self.cat_slot = self.cat_emb = None
+        if cat_cond is not None:
+            self.cat_slot = int(cat_cond["slot"])
+            self.cat_emb = nn.Embedding(int(cat_cond["n"]), h_dim)
+
         if lat_dim:  # model_conf.edep_ae: an event-level latent z (B, lat_dim), flown as one extra generated token
             self.lat_in  = nn.Linear(lat_dim, h_dim)
             self.lat_out = nn.Linear(h_dim, lat_dim)
@@ -150,6 +158,8 @@ class CFMTrafo_x(nn.Module):
             self.cond_bo_mask, self.cond_bo_types, self.cond_bo_pdgids,
         ):
             nn.init.zeros_(p)
+        if self.cat_emb is not None:  # the scale of a linear token embedding of a unit-size input
+            nn.init.normal_(self.cat_emb.weight, std=w_std * in_dim ** 0.5 / 3)
 
         if time_cond:
             # Sinusoidal time embedding, freqs scaled by h_dim.
@@ -181,6 +191,15 @@ class CFMTrafo_x(nn.Module):
         b  = torch.cat((self.cond_bi_mask, self.cond_bi_types, self.cond_bi_pdgids))
         xo = (oh.unsqueeze(-1) * x.unsqueeze(-2)).flatten(-2)  # (B, L, K * in_dim)
         return (xo @ w.transpose(1, 2).reshape(-1, self.h_dim) + oh @ b) / 3
+
+    def _embed_cat(self, x: Tensor, oh: Tensor) -> Tensor:
+        """``_embed`` with the categorical row's id (col 0) zeroed, plus its learned embedding on that row."""
+        s = self.cat_slot
+        ids = x[:, s, 0].round().long().clamp(0, self.cat_emb.num_embeddings - 1)
+        x = torch.cat((x[:, :s], F.pad(x[:, s:s + 1, 1:], (1, 0)), x[:, s + 1:]), dim=1)
+        embd = self._embed(x, oh)
+        return torch.cat((embd[:, :s], embd[:, s:s + 1] + self.cat_emb(ids).unsqueeze(1).to(embd.dtype),
+                          embd[:, s + 1:]), dim=1)
 
     def _project_out(self, h: Tensor, mask: Tensor, oh: Tensor) -> Tensor:
         """Mean of the three conditional down-projections; zero on conditioning slots."""
@@ -236,7 +255,10 @@ class CFMTrafo_x(nn.Module):
                 cond = self._time_emb(t, d)
 
         oh   = self._one_hot(mask, types, pdgids, B)
-        embd = self._embed(x, oh)
+        if self.cat_emb is None:
+            embd = self._embed(x, oh)
+        else:
+            embd = self._embed_cat(x, oh)
         if self.time_cond:
             embd = embd + cond
         if self.geom is not None:

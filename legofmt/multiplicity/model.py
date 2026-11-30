@@ -195,6 +195,8 @@ class MultModel(LightningModule):
             fp32_attention(self.model)
 
         self.proj_in_ = nn.Linear(rc.in_dim, rc.h_dim)
+        # mm_conf.cat_cond: a categorical conditioning scalar (e.g. a geometry id), embedded instead of read as a number
+        self.embd_cat_ = nn.Embedding(rc.cat_cond["n"], rc.h_dim) if rc.cat_cond else None
 
         self.embd_pp_ = nn.Embedding(rc.n_ptypes_in, rc.h_dim)
         self.embd_in_ = nn.Embedding((rc.max_seq_len - 1) * rc.max_particles, rc.h_dim)
@@ -250,9 +252,14 @@ class MultModel(LightningModule):
                      else rng.randint(8, stream).view(face.shape).to(face.device)) if self.rc.sym_aug else None)
             dirs = self.sym.canonicalize(torch.stack((x[..., -6:-3], x[..., -3:]), dim=-2), face, g)
             x[..., -6:-3], x[..., -3:] = dirs[..., 0, :], dirs[..., 1, :]
+        ids = None
+        if self.embd_cat_ is not None:   # the id's column is zeroed: it enters through its embedding only
+            col = self.rc.cat_cond["col"]
+            ids = x[..., col].round().long().clamp(0, self.embd_cat_.num_embeddings - 1)
+            x[..., col] = 0.0
         # out of place: an in-place write over to_cuboid's split views breaks the gradient log_prob needs
         x = torch.cat((x[..., :-6], self.geom_trafos.to_cuboid(x[..., -6:], d=self.pos_scale)), dim=-1)
-        return self.proj_in_(x)
+        return self.proj_in_(x) if ids is None else self.proj_in_(x) + self.embd_cat_(ids)
 
     def _opt_train(self):
         opt_train(self.opt)
