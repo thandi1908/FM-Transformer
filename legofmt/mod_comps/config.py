@@ -135,6 +135,31 @@ def _edep_ae_spec(model_conf: dict) -> dict | None:
     return spec
 
 
+def _mc_tokens_spec(conf: dict, cat: tuple[str, int] | None, where: str) -> dict | None:
+    """``{where}.mc_tokens``: ``{path: <scripts/export_mc_tokens.py output>}`` is loaded once and replaced by its
+    ``{"tokens", "padding"}`` (the path kept), so the saved config carries the table. The tokens replace the
+    ``nn.Embedding`` of the ``cat_cond`` id."""
+    spec = conf.get("mc_tokens")
+    if spec is None:
+        return None
+    if cat is None:
+        raise ValueError(f"{where}.mc_tokens embeds the id of a categorical conditioning scalar, but there is no "
+                         f"{where}.cat_cond (or meta.json cat_cond).")
+    if "tokens" not in spec:
+        loaded = torch.load(spec["path"], map_location="cpu", weights_only=False)
+        spec = {"tokens": loaded["tokens"], "padding": loaded["padding"], "path": spec["path"]}
+        conf["mc_tokens"] = spec
+    if spec["tokens"].shape[0] != cat[1]:
+        raise ValueError(f"{where}.mc_tokens has {spec['tokens'].shape[0]} ids, but cat_cond[{cat[0]!r}] has {cat[1]}.")
+    return spec
+
+
+def _cat_cond_args(conf: dict, cat: tuple[str, int], where: str, **base) -> dict:
+    """The ``cat_cond`` the model gets: ``base`` plus the marching-cube token table, if any."""
+    mc = _mc_tokens_spec(conf, cat, where)
+    return base if mc is None else {**base, "mc_tokens": mc, "mc_heads": int(conf.get("mc_heads", 4))}
+
+
 def _amp_dtype(precision) -> "torch.dtype | None":
     if isinstance(precision, torch.dtype):
         return None if precision is torch.float32 else precision
@@ -271,8 +296,9 @@ def _build_resolved(config: dict, max_seq_l: int, pdgids: torch.Tensor, state_di
     set_layout(cond_scalars)
     cat = _cat_cond_spec(model_conf.get("cat_cond"), cond_scalars, c["canon_sym"], c["sym_aug"], "model_conf")
     if cat is not None:   # CFMTrafo_x embeds the id on its row
-        model_args["cat_cond"] = {"slot": cond_slot(cat[0]), "n": cat[1]}
+        model_args["cat_cond"] = _cat_cond_args(model_conf, cat, "model_conf", slot=cond_slot(cat[0]), n=cat[1])
     else:
+        _mc_tokens_spec(model_conf, None, "model_conf")   # mc_tokens without cat_cond is an error
         model_args.pop("cat_cond", None)
     geom = model_args.get("geom_encoder")
     if geom is not None:
@@ -388,6 +414,7 @@ class ResolvedMultConfig:
     inv_n_layers: int
     inv_n_heads: int
     cat_cond: dict | None = None   # {"col", "n"}: the in_tok column holding a categorical id, and its vocab size
+    #                                (+ "mc_tokens", "mc_heads" with mm_conf.mc_tokens)
 
 
 def resolve_mult_config(full_config: dict) -> ResolvedMultConfig:
@@ -464,6 +491,10 @@ def _build_resolved_mult(config: dict, state_dict: dict | None) -> ResolvedMultC
     if cat is not None and c["train_inverse"]:
         raise NotImplementedError("mm_conf.cat_cond with train_inverse: the inverse model reads the conditioning "
                                   "scalars as numbers.")
+    if cat is None:
+        cat_cond = _mc_tokens_spec(mm_conf, None, "mm_conf")   # None; mc_tokens without cat_cond is an error
+    else:
+        cat_cond = _cat_cond_args(mm_conf, cat, "mm_conf", col=cond_scalars.index(cat[0]), n=cat[1])
 
     return ResolvedMultConfig(
         **c,
@@ -484,5 +515,5 @@ def _build_resolved_mult(config: dict, state_dict: dict | None) -> ResolvedMultC
         inv_h_dim=mm_conf.get("inv_h_dim", c["h_dim"]),
         inv_n_layers=mm_conf.get("inv_n_layers", c["n_layers"]),
         inv_n_heads=mm_conf.get("inv_n_heads", c["n_heads"]),
-        cat_cond=None if cat is None else {"col": cond_scalars.index(cat[0]), "n": cat[1]},
+        cat_cond=cat_cond,
     )

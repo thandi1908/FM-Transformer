@@ -17,6 +17,7 @@ from lightning import LightningModule
 
 from x_transformers import ContinuousTransformerWrapper, Decoder, Encoder
 
+from legofmt.cfm.mc_tokens import make_cat_emb
 from legofmt.compat import fp32_attention, needs_fp32_attention
 
 from legofmt.data.dataloaders import LEGODataset, loader_seed, make_loader
@@ -196,7 +197,8 @@ class MultModel(LightningModule):
 
         self.proj_in_ = nn.Linear(rc.in_dim, rc.h_dim)
         # mm_conf.cat_cond: a categorical conditioning scalar (e.g. a geometry id), embedded instead of read as a number
-        self.embd_cat_ = nn.Embedding(rc.cat_cond["n"], rc.h_dim) if rc.cat_cond else None
+        # (with mm_conf.mc_tokens: an attention pooling of its learned marching-cube tokens)
+        self.embd_cat_ = make_cat_emb(rc.cat_cond, rc.h_dim) if rc.cat_cond else None
 
         self.embd_pp_ = nn.Embedding(rc.n_ptypes_in, rc.h_dim)
         self.embd_in_ = nn.Embedding((rc.max_seq_len - 1) * rc.max_particles, rc.h_dim)

@@ -23,6 +23,7 @@ from x_transformers import ContinuousTransformerWrapper, Encoder
 from x_transformers.x_transformers import AdaptiveLayerScale, AdaptiveRMSNorm
 from legofmt.compat import fp32_attention, legacy_param_rename, needs_fp32_attention
 from legofmt.cfm.geom_encoder import GeomEncoder
+from legofmt.cfm.mc_tokens import make_cat_emb
 
 
 def _per_event_gammas(attn_layers: nn.Module) -> bool:
@@ -138,11 +139,12 @@ class CFMTrafo_x(nn.Module):
         self._register_load_state_dict_pre_hook(legacy_param_rename)
 
         # model_conf.cat_cond: a categorical conditioning scalar (e.g. a geometry id). Its row's token is a learned
-        # embedding of the id; the raw value is zeroed before the linear embedding, so it never enters as a number.
+        # embedding of the id (or, with model_conf.mc_tokens, an attention pooling of its learned marching-cube
+        # tokens); the raw value is zeroed before the linear embedding, so it never enters as a number.
         self.cat_slot = self.cat_emb = None
         if cat_cond is not None:
             self.cat_slot = int(cat_cond["slot"])
-            self.cat_emb = nn.Embedding(int(cat_cond["n"]), h_dim)
+            self.cat_emb = make_cat_emb(cat_cond, h_dim)
 
         if lat_dim:  # model_conf.edep_ae: an event-level latent z (B, lat_dim), flown as one extra generated token
             self.lat_in  = nn.Linear(lat_dim, h_dim)
@@ -158,7 +160,7 @@ class CFMTrafo_x(nn.Module):
             self.cond_bo_mask, self.cond_bo_types, self.cond_bo_pdgids,
         ):
             nn.init.zeros_(p)
-        if self.cat_emb is not None:  # the scale of a linear token embedding of a unit-size input
+        if isinstance(self.cat_emb, nn.Embedding):  # the scale of a linear token embedding of a unit-size input
             nn.init.normal_(self.cat_emb.weight, std=w_std * in_dim ** 0.5 / 3)
 
         if time_cond:

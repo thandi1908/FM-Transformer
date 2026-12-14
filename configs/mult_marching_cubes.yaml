@@ -42,6 +42,8 @@ config:
   mm_conf:
     cond_scalars: ["Config"]   # in_dim is derived: len(cond_scalars) + 7
     cat_cond: {Config: 256}    # Config is an id, embedded (nn.Embedding); also the default from meta.json
+    # mc_tokens: {path: /path/to/mc_tokens.pt}   # learned marching-cube tokens (scripts/export_mc_tokens.py),
+    # mc_heads: 4                                 # attention-pooled, instead of nn.Embedding(256)
     dropout: 0.05
     h_dim: 128
     n_layers: 6
