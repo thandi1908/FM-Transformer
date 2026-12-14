@@ -155,7 +155,8 @@ def _mc_tokens_spec(conf: dict, cat: tuple[str, int] | None, where: str) -> dict
 
 
 def _cat_cond_args(conf: dict, cat: tuple[str, int], where: str, **base) -> dict:
-    """The ``cat_cond`` the model gets: ``base`` plus the marching-cube token table, if any."""
+    """The ``cat_cond`` the model gets: ``base`` plus the marching-cube token table, if any (``mc_heads``: the
+    multiplicity model's pooling heads; the flow takes the tokens as rows and ignores it)."""
     mc = _mc_tokens_spec(conf, cat, where)
     return base if mc is None else {**base, "mc_tokens": mc, "mc_heads": int(conf.get("mc_heads", 4))}
 

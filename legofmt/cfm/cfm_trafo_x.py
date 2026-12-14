@@ -23,7 +23,7 @@ from x_transformers import ContinuousTransformerWrapper, Encoder
 from x_transformers.x_transformers import AdaptiveLayerScale, AdaptiveRMSNorm
 from legofmt.compat import fp32_attention, legacy_param_rename, needs_fp32_attention
 from legofmt.cfm.geom_encoder import GeomEncoder
-from legofmt.cfm.mc_tokens import make_cat_emb
+from legofmt.cfm.mc_tokens import MCTokens
 
 
 def _per_event_gammas(attn_layers: nn.Module) -> bool:
@@ -138,13 +138,17 @@ class CFMTrafo_x(nn.Module):
 
         self._register_load_state_dict_pre_hook(legacy_param_rename)
 
-        # model_conf.cat_cond: a categorical conditioning scalar (e.g. a geometry id). Its row's token is a learned
-        # embedding of the id (or, with model_conf.mc_tokens, an attention pooling of its learned marching-cube
-        # tokens); the raw value is zeroed before the linear embedding, so it never enters as a number.
-        self.cat_slot = self.cat_emb = None
+        # model_conf.cat_cond: a categorical conditioning scalar (e.g. a geometry id); the raw value is zeroed before
+        # the linear embedding, so it never enters as a number. Its row's token gets a learned embedding of the id,
+        # or, with model_conf.mc_tokens, the id's T learned marching-cube tokens become T extra conditioning rows
+        # (padded ones masked out) and the then empty id row is hidden.
+        self.cat_slot = self.cat_emb = self.mc = None
         if cat_cond is not None:
-            self.cat_slot = int(cat_cond["slot"])
-            self.cat_emb = make_cat_emb(cat_cond, h_dim)
+            self.cat_slot, self.n_cat = int(cat_cond["slot"]), int(cat_cond["n"])
+            if cat_cond.get("mc_tokens") is not None:
+                self.mc = MCTokens(cat_cond["mc_tokens"], h_dim)
+            else:
+                self.cat_emb = nn.Embedding(self.n_cat, h_dim)
 
         if lat_dim:  # model_conf.edep_ae: an event-level latent z (B, lat_dim), flown as one extra generated token
             self.lat_in  = nn.Linear(lat_dim, h_dim)
@@ -194,14 +198,17 @@ class CFMTrafo_x(nn.Module):
         xo = (oh.unsqueeze(-1) * x.unsqueeze(-2)).flatten(-2)  # (B, L, K * in_dim)
         return (xo @ w.transpose(1, 2).reshape(-1, self.h_dim) + oh @ b) / 3
 
-    def _embed_cat(self, x: Tensor, oh: Tensor) -> Tensor:
-        """``_embed`` with the categorical row's id (col 0) zeroed, plus its learned embedding on that row."""
+    def _embed_cat(self, x: Tensor, oh: Tensor) -> tuple[Tensor, Tensor]:
+        """``_embed`` with the categorical row's id (col 0) zeroed, plus its learned embedding on that row unless the
+        id enters through mc tokens; and the ids ``(B,)``."""
         s = self.cat_slot
-        ids = x[:, s, 0].round().long().clamp(0, self.cat_emb.num_embeddings - 1)
+        ids = x[:, s, 0].round().long().clamp(0, self.n_cat - 1)
         x = torch.cat((x[:, :s], F.pad(x[:, s:s + 1, 1:], (1, 0)), x[:, s + 1:]), dim=1)
         embd = self._embed(x, oh)
+        if self.cat_emb is None:
+            return embd, ids
         return torch.cat((embd[:, :s], embd[:, s:s + 1] + self.cat_emb(ids).unsqueeze(1).to(embd.dtype),
-                          embd[:, s + 1:]), dim=1)
+                          embd[:, s + 1:]), dim=1), ids
 
     def _project_out(self, h: Tensor, mask: Tensor, oh: Tensor) -> Tensor:
         """Mean of the three conditional down-projections; zero on conditioning slots."""
@@ -235,8 +242,9 @@ class CFMTrafo_x(nn.Module):
         latent ``z`` (B, lat_dim) is one more generated token, prepended, and ``(v, v_z)`` is returned."""
         B, L = x.shape[:2]
         K = 0 if self.geom is None else self.geom.K
+        T = 0 if self.mc is None else self.mc.T
         n_lat = int(self.lat_dim > 0)
-        n_pre = n_lat + K          # prepended tokens: [latent, geometry x K], then the sequence
+        n_pre = n_lat + T + K      # prepended tokens: [latent, mc tokens x T, geometry x K], then the sequence
         cond_attn = c_gen = None
         if not self.time_cond:
             cond = self.global_cond.expand(B, -1)
@@ -247,8 +255,8 @@ class CFMTrafo_x(nn.Module):
                 c_gen = self._time_emb(t, d).expand(B, 1, -1)
                 cond  = torch.where(gen, c_gen, c_con)
                 if self._packed_cond and 3 != L + n_pre <= self.h_dim:
-                    # the selector spans the whole sequence: the latent token is generated, the K geometry tokens
-                    # are conditioning tokens
+                    # the selector spans the whole sequence: the latent token is generated, the T mc and K
+                    # geometry tokens are conditioning tokens
                     sel = F.pad(gen.squeeze(-1).to(cond.dtype), (n_pre, self.h_dim - L - n_pre))
                     if n_lat:
                         sel[:, 0] = 1.0
@@ -257,10 +265,13 @@ class CFMTrafo_x(nn.Module):
                 cond = self._time_emb(t, d)
 
         oh   = self._one_hot(mask, types, pdgids, B)
-        if self.cat_emb is None:
+        if self.cat_slot is None:
             embd = self._embed(x, oh)
         else:
-            embd = self._embed_cat(x, oh)
+            embd, ids = self._embed_cat(x, oh)
+            if self.mc is not None:   # the id row is empty: the id enters through its mc tokens (prepended below)
+                attn_mask = attn_mask.clone()
+                attn_mask[:, self.cat_slot] = False
         if self.time_cond:
             embd = embd + cond
         if self.geom is not None:
@@ -274,6 +285,15 @@ class CFMTrafo_x(nn.Module):
                 attn_mask = attn_mask.clone()
                 attn_mask[:, self.geom_scalar_rows] = False
             attn_mask = torch.cat((attn_mask.new_ones(B, K), attn_mask), dim=1)
+        if self.mc is not None:   # the id's T marching-cube tokens, as conditioning rows (padded ones masked)
+            tok, pad = self.mc(ids)
+            tok = tok.to(embd.dtype)
+            if self.time_cond:
+                c_tok = c_con.expand(B, T, -1)
+                tok = tok + c_tok
+                cond = torch.cat((c_tok, cond.expand(B, -1, -1)), dim=1)
+            embd = torch.cat((tok, embd), dim=1)
+            attn_mask = torch.cat((~pad, attn_mask), dim=1)
         if n_lat:
             tok = self.lat_in(z.to(embd.dtype)).unsqueeze(1)
             if self.time_cond:
