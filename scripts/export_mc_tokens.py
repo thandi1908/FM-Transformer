@@ -38,8 +38,10 @@ def load_model(path: Path) -> tuple[MarchingCubeFieldAE, list[str]]:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("model", type=Path, help="model.pt of lego-vocab's train_marching_cube_field.py")
-    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True, help="output file, or a directory for OUT/mc_tokens.pt")
     args = p.parse_args()
+    if args.out.is_dir():
+        args.out = args.out / "mc_tokens.pt"
 
     model, kinds = load_model(args.model)
     with torch.no_grad():
