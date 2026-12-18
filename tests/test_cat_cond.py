@@ -302,42 +302,54 @@ def _mc_spec(n: int = N_CAT, T: int = 5, d: int = 12) -> dict:
             "padding": torch.arange(T) >= (1 + torch.arange(n) % T).unsqueeze(1)}
 
 
-def _mc_vf(spec: dict) -> CFMTrafo_x:
+MC_MODES = ("rows", "pool", "xattn", "pool+xattn")
+
+
+def _mc_vf(spec: dict, mode: str = "rows") -> CFMTrafo_x:
     torch.manual_seed(0)
     return CFMTrafo_x(h_dim=16, nhead=2, max_seq_l=6, ntypes=4, in_dim=7, nlayers=1, dropout=0.0, npdgids=4,
-                      cat_cond={"slot": 0, "n": N_CAT, "mc_tokens": spec},
+                      cat_cond={"slot": 0, "n": N_CAT, "mc_tokens": spec, "mc_heads": 2, "mc_mode": mode},
                       use_adaptive_rmsnorm=True, use_adaptive_layerscale=True)
 
 
-def test_mc_flow_reads_the_id_only_through_its_tokens() -> None:
+def _mc_projs(vf: CFMTrafo_x) -> list[torch.nn.Linear]:
+    """The token projections the id goes through in this mode."""
+    return [m.proj[1] for m in (vf.mc, vf.cat_emb) if m is not None]
+
+
+@pytest.mark.parametrize("mode", MC_MODES)
+def test_mc_flow_reads_the_id_only_through_its_tokens(mode) -> None:
     spec = _mc_spec()
-    vf = _mc_vf(spec).eval()
-    assert vf.cat_emb is None and vf.mc.T == 5
-    assert not any(k.startswith("mc.tokens") or k.startswith("mc.padding") for k in vf.state_dict())
+    vf = _mc_vf(spec, mode).eval()
+    assert (vf.cat_emb is not None) == ("pool" in mode) and (vf.mc is not None) == (mode != "pool")
+    assert vf.mc is None or vf.mc.T == 5
+    assert not any(".tokens" in k or ".padding" in k for k in vf.state_dict())
     assert not torch.allclose(_vf_out(vf, 3.0), _vf_out(vf, 5.0))
     same = {"tokens": spec["tokens"].clone(), "padding": spec["padding"].clone()}
     same["tokens"][5], same["padding"][5] = same["tokens"][3], same["padding"][3]
-    vf = _mc_vf(same).eval()
+    vf = _mc_vf(same, mode).eval()
     assert torch.equal(_vf_out(vf, 3.0), _vf_out(vf, 5.0))   # nothing else of the id is left
 
 
-def test_mc_flow_ignores_padding_and_trains_the_projection() -> None:
+@pytest.mark.parametrize("mode", MC_MODES)
+def test_mc_flow_ignores_padding_and_trains_the_projection(mode) -> None:
     spec = _mc_spec()
-    vf = _mc_vf(spec)
+    vf = _mc_vf(spec, mode)
     out = _vf_out(vf, 2.0)                           # id 2: 3 tokens, 2 padded
     assert out.shape == (3, 6, 7)
     assert out[:, [0, 2]].abs().max() == 0           # conditioning rows (mask 0) get no velocity
     other = {"tokens": spec["tokens"].clone(), "padding": spec["padding"]}
     other["tokens"][2, 3:] = 1e3
-    assert torch.allclose(out, _vf_out(_mc_vf(other), 2.0))
+    assert torch.allclose(out, _vf_out(_mc_vf(other, mode), 2.0))
     out.square().sum().backward()
-    assert vf.mc.proj[1].weight.grad.abs().sum() > 0
+    assert all(p.weight.grad.abs().sum() > 0 for p in _mc_projs(vf))
 
 
-def test_mc_flow_packed_and_per_token_conditions_agree() -> None:
+@pytest.mark.parametrize("mode", MC_MODES)
+def test_mc_flow_packed_and_per_token_conditions_agree(mode) -> None:
     """Per-event t uses the packed (B, 3, D) adaptive-norm condition, whose generated-token selector must skip the T
     prefix tokens; the equal per-token t (conditioning rows at t = 1) takes the unpacked path."""
-    vf = _mc_vf(_mc_spec()).eval()
+    vf = _mc_vf(_mc_spec(), mode).eval()
     assert vf._packed_cond
     B, L = 3, 6
     g = torch.Generator().manual_seed(0)
@@ -348,6 +360,45 @@ def test_mc_flow_packed_and_per_token_conditions_agree() -> None:
               pdgids=torch.randint(0, 4, (B, L, 1), generator=g))
     torch.testing.assert_close(vf(x, t=torch.full((B, 1), 0.3), **ex), vf(x, t=torch.where(mask == 1, 0.3, 1.0), **ex),
                                rtol=1e-5, atol=1e-6)
+
+
+def test_mc_flow_xattn_cross_attends_without_prefix_rows() -> None:
+    vf = _mc_vf(_mc_spec(), "xattn")
+    assert vf.mc_xattn and not vf.mc_rows and vf.vf.attn_layers.layer_types == ("a", "c", "f")
+    assert _mc_vf(_mc_spec(), "rows").vf.attn_layers.layer_types == ("a", "f")
+    deep = CFMTrafo_x(h_dim=16, nhead=2, max_seq_l=6, ntypes=4, in_dim=7, nlayers=6, dropout=0.0, npdgids=4,
+                      cat_cond={"slot": 0, "n": N_CAT, "mc_tokens": _mc_spec(), "mc_mode": "xattn"},
+                      use_adaptive_rmsnorm=True, use_adaptive_layerscale=True)
+    assert deep.mc_xattn_at == [0, 2, 4]   # the default 3 cross-attention layers of 6, evenly spaced
+    assert deep.vf.attn_layers.layer_types == ("a", "c", "f", "a", "f") * 3
+    assert _vf_out(deep, 2.0).shape == (3, 6, 7)
+    seen = []
+    vf.vf.attn_layers.register_forward_pre_hook(lambda m, a, kw: seen.append((a[0].shape, kw["context"].shape)),
+                                                with_kwargs=True)
+    assert _vf_out(vf, 2.0).shape == (3, 6, 7)
+    assert seen == [(torch.Size([3, 6, 16]), torch.Size([3, 5, 16]))]   # the sequence as is, the T tokens aside
+
+
+def test_mc_flow_pool_is_the_id_rows_embedding() -> None:
+    vf = _mc_vf(_mc_spec(), "pool").eval()
+    keys = vf.state_dict().keys()
+    assert vf.mc is None and any(k.startswith("cat_emb.query") for k in keys)   # V2's names
+    assert any(k.startswith("cat_emb.attn") for k in keys) and not any(k.startswith("mc.") for k in keys)
+    with torch.no_grad():
+        vf.cat_emb.attn.out_proj.weight.zero_()
+        vf.cat_emb.attn.out_proj.bias.zero_()
+    assert torch.equal(_vf_out(vf, 3.0), _vf_out(vf, 5.0))
+
+
+def test_mc_mode_checks() -> None:
+    from legofmt.mod_comps.config import _cat_cond_args
+    with pytest.raises(ValueError, match="mc_mode"):
+        _mc_vf(_mc_spec(), "concat")
+    spec = _mc_spec()
+    with pytest.raises(ValueError, match="model_conf.mc_mode"):
+        _cat_cond_args({"mc_tokens": spec, "mc_mode": "concat"}, ("Config", N_CAT), "model_conf", slot=0, n=N_CAT)
+    args = _cat_cond_args({"mc_tokens": spec}, ("Config", N_CAT), "model_conf", slot=0, n=N_CAT)
+    assert args["mc_mode"] == "rows" and args["mc_xattn_layers"] == 3
 
 
 def test_mc_mult_proj_in() -> None:
@@ -374,24 +425,29 @@ def test_mc_spec_checks(tmp_path) -> None:
         _mc_tokens_spec({"mc_tokens": {"path": str(path)}}, None, "model_conf")
 
 
-def _mc_flow_cfg(data: Path, mc_path: Path) -> dict:
-    return {"dl_conf": {"lds_args": {"data": str(data)}, "bs": 8, "num_workers": 0},
+def _mc_flow_cfg(data: Path, mc_path: Path, mode: str | None = None) -> dict:
+    cfg = {"dl_conf": {"lds_args": {"data": str(data)}, "bs": 8, "num_workers": 0},
             "val_conf": {"val_frac": 0.2, "seed": 0},
             "base_conf": {"kappa": 8.0, "base_dist": "poles", "scale_dist": "uniform"},
             "model_conf": {"manifold": MANIFOLD, "mc_tokens": {"path": str(mc_path)},
                            "model_args": {"h_dim": 16, "nlayers": 1, "nhead": 2, "in_dim": 7, "ff_mult": 1,
                                           "dropout": 0.0, "use_adaptive_rmsnorm": True}},
             "opt_conf": {"opt": "schedulefree", "lr": 1e-3}}
+    if mode is not None:
+        cfg["model_conf"]["mc_mode"] = mode
+    return cfg
 
 
-def test_mc_flow_trains_and_reloads_without_the_file(mc_dir, tmp_path) -> None:
+@pytest.mark.parametrize("mode", [None, "xattn", "pool+xattn"])
+def test_mc_flow_trains_and_reloads_without_the_file(mc_dir, tmp_path, mode) -> None:
     from legofmt.main.modules import LEGOLtng
     mc_path = tmp_path / "mc_tokens.pt"
     torch.save(_mc_spec(256), mc_path)
     torch.manual_seed(0)
-    model = LEGOLtng(_mc_flow_cfg(mc_dir[1], mc_path))
+    model = LEGOLtng(_mc_flow_cfg(mc_dir[1], mc_path, mode))
     vf = uncompiled(model.model).vf
-    assert vf.cat_emb is None and vf.mc.num_embeddings == 256
+    assert (vf.cat_emb is None) == (mode != "pool+xattn") and vf.mc.num_embeddings == 256
+    assert vf.mc_xattn == (mode is not None)
     model.setup()
     batch = model.on_before_batch_transfer(next(iter(model.train_dataloader())), 0)
     model.on_fit_start()
@@ -399,14 +455,14 @@ def test_mc_flow_trains_and_reloads_without_the_file(mc_dir, tmp_path) -> None:
     loss = model._step(batch, 0)
     assert torch.isfinite(loss)
     loss.backward()
-    assert vf.mc.proj[1].weight.grad.abs().sum() > 0
+    assert all(p.weight.grad.abs().sum() > 0 for p in _mc_projs(vf))
 
     ckpt = tmp_path / "flow.pt"   # as scripts/train.py saves it
     torch.save({"state_dict": vf.state_dict(), "config": model.rc.config}, ckpt)
     mc_path.unlink()              # the checkpoint's config carries the table
     full = torch.load(ckpt, weights_only=False)
     vf2 = uncompiled(LEGOLtng(full).model).vf
-    assert torch.equal(vf2.mc.tokens, vf.mc.tokens)
+    assert torch.equal(vf2.mc.tokens, vf.mc.tokens) and vf2.mc_xattn == vf.mc_xattn
     vf.eval(), vf2.eval()
     with torch.no_grad():
         for a, b in zip(vf2.mc(torch.tensor([0, 5, 255])), vf.mc(torch.tensor([0, 5, 255]))):

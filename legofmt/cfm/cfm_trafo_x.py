@@ -9,6 +9,11 @@ sinusoidal embeddings passed to x-transformers as ``condition=`` for adaptive
 RMSNorm. With one ``(t, d)`` per event the condition takes two values per event
 (generated tokens, conditioning tokens), and the adaptive norms are handed those
 two rows rather than ``L`` (``_per_event_gammas``).
+
+With ``cat_cond.mc_tokens`` the categorical id enters through its learned marching-cube tokens, as ``mc_mode`` says:
+``rows`` prepends them as conditioning rows, ``pool`` attention-pools them onto the id row, ``xattn`` gives
+``mc_xattn_layers`` evenly spaced layers a cross-attention to them (an ``('a', 'c', 'f')`` block, the others stay
+``('a', 'f')``), and ``pool+xattn`` does both.
 """
 
 from __future__ import annotations
@@ -23,7 +28,7 @@ from x_transformers import ContinuousTransformerWrapper, Encoder
 from x_transformers.x_transformers import AdaptiveLayerScale, AdaptiveRMSNorm
 from legofmt.compat import fp32_attention, legacy_param_rename, needs_fp32_attention
 from legofmt.cfm.geom_encoder import GeomEncoder
-from legofmt.cfm.mc_tokens import MCTokens
+from legofmt.cfm.mc_tokens import MCTokenEmbed, MCTokens
 
 
 def _per_event_gammas(attn_layers: nn.Module) -> bool:
@@ -100,6 +105,31 @@ class CFMTrafo_x(nn.Module):
         self.step_cond = step_cond
         self.lat_dim = lat_dim
 
+        # model_conf.cat_cond: a categorical conditioning scalar (e.g. a geometry id); the raw value is zeroed before
+        # the linear embedding, so it never enters as a number. Its row's token gets a learned embedding of the id;
+        # with model_conf.mc_tokens the id's learned marching-cube tokens replace it, per model_conf.mc_mode:
+        #   rows        the T tokens become T extra conditioning rows (padded ones masked out)
+        #   pool        an attention pooling of the tokens is the id row's embedding
+        #   xattn       mc_xattn_layers (default 3) evenly spaced layers cross-attend to the tokens (padded ones masked)
+        #   pool+xattn  both pool and xattn
+        # Without a pooled embedding (rows, xattn) the then empty id row is hidden.
+        # The mode is read here, as the Encoder needs to know about xattn; the modules are made after it, so the
+        # initialisation of the modes that existed before mc_mode is unchanged for a given seed.
+        self.cat_slot = self.cat_emb = self.mc = None
+        mc_spec = None if cat_cond is None else cat_cond.get("mc_tokens")
+        mc_mode = None if mc_spec is None else cat_cond.get("mc_mode", "rows")
+        if mc_mode not in (None, "rows", "pool", "xattn", "pool+xattn"):
+            raise ValueError(f"cat_cond.mc_mode must be rows, pool, xattn or pool+xattn, got {mc_mode!r}.")
+        self.mc_rows, self.mc_xattn = mc_mode == "rows", "xattn" in (mc_mode or "")
+        layer_kw = {}
+        if self.mc_xattn:
+            n_x = min(int(cat_cond.get("mc_xattn_layers", 3)), nlayers)
+            if n_x < 1:
+                raise ValueError(f"cat_cond.mc_xattn_layers must be at least 1, got {n_x}.")
+            self.mc_xattn_at = sorted({round(k * nlayers / n_x) for k in range(n_x)})   # 6 layers, 3: 0, 2, 4
+            layer_kw = dict(cross_attend=True, custom_layers=sum(
+                (("a", "c", "f") if i in self.mc_xattn_at else ("a", "f") for i in range(nlayers)), ()))
+
         self.vf = ContinuousTransformerWrapper(
             dim_in=dim_in_out,
             dim_out=dim_in_out,
@@ -114,6 +144,7 @@ class CFMTrafo_x(nn.Module):
                 ff_dropout=dropout,
                 ff_mult=ff_mult,
                 dim_condition=h_dim,
+                **layer_kw,
                 **kwargs,
             ),
         )
@@ -138,17 +169,14 @@ class CFMTrafo_x(nn.Module):
 
         self._register_load_state_dict_pre_hook(legacy_param_rename)
 
-        # model_conf.cat_cond: a categorical conditioning scalar (e.g. a geometry id); the raw value is zeroed before
-        # the linear embedding, so it never enters as a number. Its row's token gets a learned embedding of the id,
-        # or, with model_conf.mc_tokens, the id's T learned marching-cube tokens become T extra conditioning rows
-        # (padded ones masked out) and the then empty id row is hidden.
-        self.cat_slot = self.cat_emb = self.mc = None
         if cat_cond is not None:
             self.cat_slot, self.n_cat = int(cat_cond["slot"]), int(cat_cond["n"])
-            if cat_cond.get("mc_tokens") is not None:
-                self.mc = MCTokens(cat_cond["mc_tokens"], h_dim)
-            else:
+            if mc_spec is None:
                 self.cat_emb = nn.Embedding(self.n_cat, h_dim)
+            if "pool" in (mc_mode or ""):
+                self.cat_emb = MCTokenEmbed(mc_spec, h_dim, int(cat_cond.get("mc_heads", 4)))
+            if mc_mode is not None and mc_mode != "pool":
+                self.mc = MCTokens(mc_spec, h_dim)
 
         if lat_dim:  # model_conf.edep_ae: an event-level latent z (B, lat_dim), flown as one extra generated token
             self.lat_in  = nn.Linear(lat_dim, h_dim)
@@ -242,7 +270,7 @@ class CFMTrafo_x(nn.Module):
         latent ``z`` (B, lat_dim) is one more generated token, prepended, and ``(v, v_z)`` is returned."""
         B, L = x.shape[:2]
         K = 0 if self.geom is None else self.geom.K
-        T = 0 if self.mc is None else self.mc.T
+        T = self.mc.T if self.mc_rows else 0
         n_lat = int(self.lat_dim > 0)
         n_pre = n_lat + T + K      # prepended tokens: [latent, mc tokens x T, geometry x K], then the sequence
         cond_attn = c_gen = None
@@ -269,7 +297,7 @@ class CFMTrafo_x(nn.Module):
             embd = self._embed(x, oh)
         else:
             embd, ids = self._embed_cat(x, oh)
-            if self.mc is not None:   # the id row is empty: the id enters through its mc tokens (prepended below)
+            if self.cat_emb is None:   # the id row is empty: the id enters through its mc tokens (rows or context)
                 attn_mask = attn_mask.clone()
                 attn_mask[:, self.cat_slot] = False
         if self.time_cond:
@@ -285,7 +313,11 @@ class CFMTrafo_x(nn.Module):
                 attn_mask = attn_mask.clone()
                 attn_mask[:, self.geom_scalar_rows] = False
             attn_mask = torch.cat((attn_mask.new_ones(B, K), attn_mask), dim=1)
-        if self.mc is not None:   # the id's T marching-cube tokens, as conditioning rows (padded ones masked)
+        ctx = {}
+        if self.mc_xattn:         # the id's marching-cube tokens, as the cross-attention layers' context
+            tok, pad = self.mc(ids)
+            ctx = dict(context=tok.to(embd.dtype), context_mask=~pad)
+        if self.mc_rows:          # the id's T marching-cube tokens, as conditioning rows (padded ones masked)
             tok, pad = self.mc(ids)
             tok = tok.to(embd.dtype)
             if self.time_cond:
@@ -311,6 +343,6 @@ class CFMTrafo_x(nn.Module):
         # project_in / project_out are identities unless dim_in_out was set.
         embd = self.vf.emb_dropout(self.vf.project_in(embd))
         h = self.vf.project_out(self.vf.attn_layers(
-            embd, mask=attn_mask, condition=cond if cond_attn is None else cond_attn))
+            embd, mask=attn_mask, condition=cond if cond_attn is None else cond_attn, **ctx))
         v = self._project_out(h[:, n_pre:], mask, oh)
         return (v, self.lat_out(h[:, 0])) if n_lat else v

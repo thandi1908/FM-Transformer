@@ -154,11 +154,23 @@ def _mc_tokens_spec(conf: dict, cat: tuple[str, int] | None, where: str) -> dict
     return spec
 
 
+MC_MODES = ("rows", "pool", "xattn", "pool+xattn")
+
+
 def _cat_cond_args(conf: dict, cat: tuple[str, int], where: str, **base) -> dict:
-    """The ``cat_cond`` the model gets: ``base`` plus the marching-cube token table, if any (``mc_heads``: the
-    multiplicity model's pooling heads; the flow takes the tokens as rows and ignores it)."""
+    """The ``cat_cond`` the model gets: ``base`` plus the marching-cube token table, if any. ``mc_heads``: the heads
+    of the attention pooling (the multiplicity model, and the flow's pool modes). ``mc_mode``: how the flow takes the
+    tokens (``rows``: prepended conditioning rows; ``pool``: pooled onto the id row; ``xattn``: cross-attention
+    context in ``mc_xattn_layers`` (default 3) evenly spaced layers; ``pool+xattn``: both); the multiplicity model
+    always pools and ignores both."""
     mc = _mc_tokens_spec(conf, cat, where)
-    return base if mc is None else {**base, "mc_tokens": mc, "mc_heads": int(conf.get("mc_heads", 4))}
+    if mc is None:
+        return base
+    mode = str(conf.get("mc_mode", "rows"))
+    if mode not in MC_MODES:
+        raise ValueError(f"{where}.mc_mode must be one of {MC_MODES}, got {mode!r}.")
+    return {**base, "mc_tokens": mc, "mc_heads": int(conf.get("mc_heads", 4)), "mc_mode": mode,
+            "mc_xattn_layers": int(conf.get("mc_xattn_layers", 3))}
 
 
 def _amp_dtype(precision) -> "torch.dtype | None":

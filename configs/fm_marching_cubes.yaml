@@ -60,7 +60,12 @@ config:
     ot_coupling: true
     # max_energy (1000 MeV), cond_scalars ([Config]) and cat_cond ({Config: 256}) come from meta.json
     # mc_tokens: {path: /path/to/mc_tokens.pt}   # learned marching-cube tokens (scripts/export_mc_tokens.py): each
-    #                                             # cube's T tokens as extra conditioning rows, instead of nn.Embedding(256)
+    #                                             # cube's T tokens instead of nn.Embedding(256), taken as mc_mode says:
+    # mc_mode: rows      # rows: T extra conditioning rows of the sequence (the Config row hidden)
+    #                    # pool: attention-pooled (mc_heads) onto the Config row
+    #                    # xattn: mc_xattn_layers layers cross-attend to the tokens (the Config row hidden)
+    # mc_xattn_layers: 3  # xattn modes: how many layers cross-attend, evenly spaced (of 6: layers 0, 2, 4)
+    #                    # pool+xattn: both
     t_dist: sd3
     t_dist_scale: 0.0
     t_dist_shift: 1.3       # density ~ k*t^(k-1): slight right shift toward t=1 (1.0 = off)

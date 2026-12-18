@@ -3,8 +3,10 @@
 
 ``scripts/export_mc_tokens.py`` encodes every configuration with lego-vocab's frozen ``MarchingCubeFieldAE`` into a
 padded table ``tokens [n, T, d_mc]`` (``padding [n, T]``, True where a configuration has no token). The flow
-(``CFMTrafo_x``) takes an id's ``T`` projected tokens as extra conditioning rows of its sequence (``MCTokens``); the
-multiplicity model, which needs one vector, attention-pools them with a learned query (``MCTokenEmbed``).
+(``CFMTrafo_x``) takes an id's ``T`` projected tokens (``MCTokens``) as extra conditioning rows of its sequence
+(``mc_mode: rows``) or as the cross-attention context of ``mc_xattn_layers`` layers (``xattn``), or their attention pooling with a learned
+query (``MCTokenEmbed``) as the id row's embedding (``pool``), or the last two together (``pool+xattn``). The
+multiplicity model, which needs one vector, always pools.
 """
 
 from __future__ import annotations
